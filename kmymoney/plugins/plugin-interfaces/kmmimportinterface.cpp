@@ -40,13 +40,15 @@ QUrl KMyMoneyPlugin::KMMImportInterface::selectFile(const QString& title,
     dialog->setOption(QFileDialog::DontUseNativeDialog);
 
     // insert additional widgets into the file open dialog
-    QGridLayout* layout = qobject_cast<QGridLayout*>(dialog->layout());
-    if (layout) {
-        layout->addWidget(widget, layout->rowCount(), 0, 1, layout->columnCount());
-    }
+    if (widget) {
+        QGridLayout* layout = qobject_cast<QGridLayout*>(dialog->layout());
+        if (layout) {
+            layout->addWidget(widget, layout->rowCount(), 0, 1, layout->columnCount());
+        }
 
-    // increase dialog height by the height of the additionally added widget
-    dialog->resize(dialog->width(), dialog->height() + widget->height());
+        // increase dialog height by the height of the additionally added widget
+        dialog->resize(dialog->width(), dialog->height() + widget->height());
+    }
 
     QUrl url;
     if (dialog->exec() == QDialog::Accepted && dialog != nullptr) {
