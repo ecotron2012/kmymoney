@@ -9,7 +9,7 @@
 # Remove:  sudo pacman -R kmymoney-git
 
 pkgname=kmymoney-git
-pkgver=5.1.95.r1120.ga0297a8da
+pkgver=5.2.70.r10872.g25064b688
 pkgrel=1
 pkgdesc="Personal finance manager by KDE (local build with spreadsheet bank statement importer)"
 arch=('x86_64')
@@ -44,6 +44,11 @@ optdepends=(
     'breeze-icons: icon theme used by KMyMoney'
     'woob: online banking through web scraping (woob plugin)'
 )
+makedepends=(
+    'cmake'
+    'extra-cmake-modules'
+    'git'
+)
 provides=('kmymoney')
 conflicts=('kmymoney')
 options=('!debug' '!lto')
@@ -53,14 +58,26 @@ _srcdir="$(realpath "$startdir/../..")"
 _builddir="$_srcdir/build"
 
 pkgver() {
-    # e.g. v5.1.95-1119-g127227c6f -> 5.1.95.r1119.g127227c6f
-    git -C "$_srcdir" describe --long --tags --abbrev=9 | sed 's/^v//; s/\([^-]*-g\)/r\1/; s/-/./g'
+    # version of the sources (RELEASE_SERVICE_VERSION in CMakeLists.txt),
+    # number of commits and commit, e.g. 5.2.70.r10871.g25064b688.
+    # It does not use git describe: clones of the fork have no tags.
+    local _major _minor _micro
+    _major=$(sed -n 's/^set(RELEASE_SERVICE_VERSION_MAJOR "\([0-9]*\)")/\1/p' "$_srcdir/CMakeLists.txt")
+    _minor=$(sed -n 's/^set(RELEASE_SERVICE_VERSION_MINOR "\([0-9]*\)")/\1/p' "$_srcdir/CMakeLists.txt")
+    _micro=$(sed -n 's/^set(RELEASE_SERVICE_VERSION_MICRO "\([0-9]*\)")/\1/p' "$_srcdir/CMakeLists.txt")
+    printf "%s.%s.%s.r%s.g%s" "$_major" "$_minor" "$_micro" \
+        "$(git -C "$_srcdir" rev-list --count HEAD)" \
+        "$(git -C "$_srcdir" rev-parse --short=9 HEAD)"
 }
 
 build() {
     # re-run the configuration so that newly installed optional
     # dependencies (e.g. kdiagram for the reports view) are detected
-    cmake -S "$_srcdir" -B "$_builddir"
+    # (on a fresh clone this creates the build directory)
+    cmake -S "$_srcdir" -B "$_builddir" \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+        -DBUILD_TESTING=OFF
     cmake --build "$_builddir" --parallel "$(nproc)"
 }
 
