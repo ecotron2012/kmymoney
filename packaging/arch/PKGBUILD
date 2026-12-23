@@ -1,0 +1,69 @@
+# Local Arch Linux package of this KMyMoney checkout
+# (upstream master plus the spreadsheet bank statement importer).
+#
+# It does not download or compile the sources from scratch: build()
+# brings the existing CMake build directory up to date (incremental
+# build) and package() installs it into the package.
+#
+# Usage:   cd packaging/arch && makepkg -si     build and install / upgrade
+# Remove:  sudo pacman -R kmymoney-git
+
+pkgname=kmymoney-git
+pkgver=5.1.95.r1120.ga0297a8da
+pkgrel=1
+pkgdesc="Personal finance manager by KDE (local build with spreadsheet bank statement importer)"
+arch=('x86_64')
+url="https://kmymoney.org/"
+license=('GPL-2.0-or-later')
+depends=(
+    'gmp'
+    'karchive'
+    'kcmutils'
+    'kcolorscheme'
+    'kcompletion'
+    'kconfig'
+    'kconfigwidgets'
+    'kcoreaddons'
+    'kcrash'
+    'kdiagram'
+    'ki18n'
+    'kio'
+    'kitemmodels'
+    'kitemviews'
+    'kjobwidgets'
+    'ktextwidgets'
+    'kwidgetsaddons'
+    'kxmlgui'
+    'libalkimia'
+    'python'
+    'qt6-base'
+    'qtkeychain-qt6'
+    'sonnet'
+)
+optdepends=(
+    'breeze-icons: icon theme used by KMyMoney'
+    'woob: online banking through web scraping (woob plugin)'
+)
+provides=('kmymoney')
+conflicts=('kmymoney')
+options=('!debug' '!lto')
+
+# the source tree (two levels above this file) and its CMake build directory
+_srcdir="$(realpath "$startdir/../..")"
+_builddir="$_srcdir/build"
+
+pkgver() {
+    # e.g. v5.1.95-1119-g127227c6f -> 5.1.95.r1119.g127227c6f
+    git -C "$_srcdir" describe --long --tags --abbrev=9 | sed 's/^v//; s/\([^-]*-g\)/r\1/; s/-/./g'
+}
+
+build() {
+    # re-run the configuration so that newly installed optional
+    # dependencies (e.g. kdiagram for the reports view) are detected
+    cmake -S "$_srcdir" -B "$_builddir"
+    cmake --build "$_builddir" --parallel "$(nproc)"
+}
+
+package() {
+    DESTDIR="$pkgdir" cmake --install "$_builddir"
+}
