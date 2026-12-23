@@ -13,10 +13,12 @@
 #include <QDialogButtonBox>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLocale>
 #include <QPushButton>
+#include <QSet>
 #include <QTableWidget>
 #include <QVBoxLayout>
 
@@ -38,6 +40,9 @@
 #include "mymoneyexception.h"
 #include "mymoneyfile.h"
 #include "mymoneymoney.h"
+#include "mymoneysplit.h"
+#include "mymoneytransaction.h"
+#include "mymoneytransactionfilter.h"
 
 namespace {
 
@@ -123,6 +128,17 @@ QString correctionKey(const QString& description)
     return key.simplified();
 }
 
+/// columns of the preview table
+enum Column {
+    ImportColumn = 0,
+    DateColumn,
+    DescriptionColumn,
+    DetailsColumn,
+    AmountColumn,
+    CreditColumn,
+    ColumnCount,
+};
+
 void selectData(QComboBox* combo, const QString& id)
 {
     const auto idx = combo->findData(id);
@@ -172,9 +188,10 @@ XlsImportDialog::XlsImportDialog(const QString& filename,
     , m_warnings(new QLabel(this))
     , m_movementsLabel(nullptr)
     , m_verification(new QLabel(this))
+    , m_autoSelection(new QLabel(this))
     , m_verificationFailed(false)
     , m_fillingPreview(false)
-    , m_table(new QTableWidget(0, 5, this))
+    , m_table(new QTableWidget(0, ColumnCount, this))
     , m_importButton(nullptr)
 {
     setWindowTitle(i18nc("@title:window", "Import bank statement spreadsheet"));
@@ -238,8 +255,14 @@ XlsImportDialog::XlsImportDialog(const QString& filename,
     m_verification->setTextFormat(Qt::RichText);
     layout->addWidget(m_verification);
 
+    m_autoSelection->setWordWrap(true);
+    m_autoSelection->setStyleSheet(QStringLiteral("color: #2c6fbb;"));
+    m_autoSelection->hide();
+    layout->addWidget(m_autoSelection);
+
     // preview of the movements
-    m_table->setHorizontalHeaderLabels({i18nc("@title:column", "Date"),
+    m_table->setHorizontalHeaderLabels({i18nc("@title:column movement is imported", "Import"),
+                                        i18nc("@title:column", "Date"),
                                         i18nc("@title:column", "Description"),
                                         i18nc("@title:column", "Details"),
                                         i18nc("@title:column", "Amount"),
@@ -247,8 +270,24 @@ XlsImportDialog::XlsImportDialog(const QString& filename,
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_table->verticalHeader()->hide();
-    m_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_table->horizontalHeader()->setSectionResizeMode(DescriptionColumn, QHeaderView::Stretch);
+    m_table->horizontalHeaderItem(ImportColumn)
+        ->setToolTip(i18nc("@info:tooltip", "Uncheck the movements that must not be imported, e.g. those already entered in KMyMoney"));
+
+    auto selectionButtons = new QHBoxLayout;
+    auto selectAll = new QPushButton(i18nc("@action:button", "Select all"), this);
+    auto selectNone = new QPushButton(i18nc("@action:button", "Select none"), this);
+    selectionButtons->addWidget(selectAll);
+    selectionButtons->addWidget(selectNone);
+    selectionButtons->addStretch();
+    layout->addLayout(selectionButtons);
     layout->addWidget(m_table, 1);
+    connect(selectAll, &QPushButton::clicked, this, [this]() {
+        setAllSelected(true);
+    });
+    connect(selectNone, &QPushButton::clicked, this, [this]() {
+        setAllSelected(false);
+    });
 
     auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     m_importButton = buttons->button(QDialogButtonBox::Ok);
@@ -258,7 +297,7 @@ XlsImportDialog::XlsImportDialog(const QString& filename,
     layout->addWidget(buttons);
 
     connect(m_table, &QTableWidget::cellChanged, this, &XlsImportDialog::onItemChanged);
-    connect(m_accountCombo, &QComboBox::currentIndexChanged, this, &XlsImportDialog::updateVerification);
+    connect(m_accountCombo, &QComboBox::currentIndexChanged, this, &XlsImportDialog::autoSelect);
     connect(m_installmentsCombo, &QComboBox::currentIndexChanged, this, &XlsImportDialog::updateInstallmentsHint);
     connect(m_presetCombo, &QComboBox::currentIndexChanged, this, [this]() {
         loadPreset(static_cast<StatementPreset>(m_presetCombo->currentData().toInt()));
@@ -274,6 +313,7 @@ void XlsImportDialog::loadPreset(StatementPreset preset)
         m_statement = BankStatementData();
         m_statement.preset = preset;
     }
+    m_selected.fill(true, m_statement.movements.size());
     applyRememberedCorrections();
 
     const bool creditCard = preset == StatementPreset::CreditCard;
@@ -289,8 +329,8 @@ void XlsImportDialog::loadPreset(StatementPreset preset)
         m_paymentCategoryCombo->setToolTip(i18nc("@info:tooltip", "Category assigned to payments (cargos)"));
     }
 
-    m_table->horizontalHeaderItem(4)->setText(creditCard ? i18nc("@title:column", "Payment to card") : i18nc("@title:column", "Deposit"));
-    m_table->horizontalHeaderItem(4)->setToolTip(
+    m_table->horizontalHeaderItem(CreditColumn)->setText(creditCard ? i18nc("@title:column", "Payment to card") : i18nc("@title:column", "Deposit"));
+    m_table->horizontalHeaderItem(CreditColumn)->setToolTip(
         i18nc("@info:tooltip", "Checked: the movement increases the balance (deposit / payment to the card). Uncheck it to turn it into a payment / charge."));
 
     // the choices remembered for this kind of statement
@@ -308,9 +348,8 @@ void XlsImportDialog::loadPreset(StatementPreset preset)
 
     fillSummary(ok ? QString() : error);
     fillPreview();
-    updateVerification();
-    updateInstallmentsHint();
-    m_importButton->setEnabled(ok);
+    autoSelect();
+    m_importButton->setEnabled(ok && selectedCount() > 0);
 }
 
 void XlsImportDialog::fillSummary(const QString& error)
@@ -371,14 +410,30 @@ void XlsImportDialog::updateTotals()
         else
             st.totalCredits += mv.amount;
     }
+    // the totals of the movements that will be imported
+    qint64 selectedDebits = 0;
+    qint64 selectedCredits = 0;
+    for (int i = 0; i < st.movements.size(); ++i) {
+        if (!isSelected(i))
+            continue;
+        const auto amount = st.movements.at(i).amount;
+        if (amount < 0)
+            selectedDebits += -amount;
+        else
+            selectedCredits += amount;
+    }
+    const auto selected = selectedCount();
+    if (m_importButton)
+        m_importButton->setEnabled(selected > 0);
     if (!m_movementsLabel)
         return;
     const auto count = static_cast<int>(st.movements.size());
-    const auto debits = formatAmount(st.totalDebits, st.currency);
-    const auto credits = formatAmount(st.totalCredits, st.currency);
+    const auto debits = formatAmount(selectedDebits, st.currency);
+    const auto credits = formatAmount(selectedCredits, st.currency);
+    const auto movements = selected == count ? QString::number(count) : i18nc("@label number of movements", "%1 of %2 selected", selected, count);
     m_movementsLabel->setText(st.preset == StatementPreset::CreditCard
-                                  ? i18nc("@label number of movements and totals", "%1 (charges: %2, payments to the card: %3)", count, debits, credits)
-                                  : i18nc("@label number of movements and totals", "%1 (payments: %2, deposits: %3)", count, debits, credits));
+                                  ? i18nc("@label number of movements and totals", "%1 (charges: %2, payments to the card: %3)", movements, debits, credits)
+                                  : i18nc("@label number of movements and totals", "%1 (payments: %2, deposits: %3)", movements, debits, credits));
 }
 
 void XlsImportDialog::updateVerification()
@@ -424,7 +479,14 @@ void XlsImportDialog::updateVerification()
     }
 
     const MyMoneyMoney previous(previousBalanceText);
-    const MyMoneyMoney movements(st.totalCredits - st.totalDebits, 100);
+    // only the movements that will be imported: those already in the
+    // account are part of the previous balance
+    qint64 selectedSum = 0;
+    for (int i = 0; i < st.movements.size(); ++i) {
+        if (isSelected(i))
+            selectedSum += st.movements.at(i).amount;
+    }
+    const MyMoneyMoney movements(selectedSum, 100);
     const MyMoneyMoney closing(st.closingBalance, 100);
     const auto expected = previous + movements;
     const bool creditCard = st.preset == StatementPreset::CreditCard;
@@ -442,11 +504,11 @@ void XlsImportDialog::updateVerification()
         setText(QStringLiteral("#c0392b"),
                 creditCard ? i18nc("@info",
                                    "✘ The movements do not add up: previous debt %1 + charges − payments = %2, but the billed amount is %3 (difference %4). "
-                                   "Check the type of the movements in the last column.",
+                                   "Check the type of the movements in the last column and which movements are selected for import.",
                                    show(previous), show(expected), show(closing), show(closing - expected))
                            : i18nc("@info",
                                    "✘ The movements do not add up: previous balance %1 + movements = %2, but the closing balance is %3 (difference %4). "
-                                   "Check the type of the movements in the last column.",
+                                   "Check the type of the movements in the last column and which movements are selected for import.",
                                    show(previous), show(expected), show(closing), show(closing - expected)));
     }
 }
@@ -494,27 +556,159 @@ void XlsImportDialog::setMovementCredit(int row, bool credit)
 
     const bool wasFilling = m_fillingPreview;
     m_fillingPreview = true;
-    m_table->item(row, 4)->setCheckState(credit ? Qt::Checked : Qt::Unchecked);
-    auto amount = m_table->item(row, 3);
-    amount->setText(formatAmount(mv.amount, m_statement.currency));
-    amount->setForeground(mv.amount < 0 ? QBrush(Qt::red) : m_table->palette().text());
+    m_table->item(row, CreditColumn)->setCheckState(credit ? Qt::Checked : Qt::Unchecked);
+    m_table->item(row, AmountColumn)->setText(formatAmount(mv.amount, m_statement.currency));
+    updateRowStyle(row);
+    m_fillingPreview = wasFilling;
+}
+
+void XlsImportDialog::updateRowStyle(int row)
+{
+    const auto& mv = m_statement.movements.at(row);
+    const bool credit = mv.amount > 0;
     const bool corrected = credit != m_parsedCredit.value(row, credit);
-    auto font = m_table->item(row, 1)->font();
+    const bool selected = isSelected(row);
+    const auto palette = m_table->palette();
+    const auto disabledText = palette.brush(QPalette::Disabled, QPalette::Text);
+
+    auto font = m_table->font();
     font.setItalic(corrected);
-    for (int col = 0; col < m_table->columnCount(); ++col) {
-        if (auto item = m_table->item(row, col)) {
+    font.setStrikeOut(!selected);
+    QString toolTip;
+    if (!selected)
+        toolTip = i18nc("@info:tooltip", "This movement will not be imported");
+    else if (corrected)
+        toolTip = i18nc("@info:tooltip", "Type corrected by you; it will be remembered for movements with this description");
+
+    for (int col = DateColumn; col < ColumnCount; ++col) {
+        auto item = m_table->item(row, col);
+        if (!item)
+            continue;
+        if (col != CreditColumn)
             item->setFont(font);
-            item->setToolTip(corrected ? i18nc("@info:tooltip", "Type corrected by you; it will be remembered for movements with this description") : QString());
+        item->setToolTip(toolTip);
+        if (!selected)
+            item->setForeground(disabledText);
+        else if (col == AmountColumn && mv.amount < 0)
+            item->setForeground(Qt::red);
+        else
+            item->setForeground(palette.text());
+    }
+}
+
+bool XlsImportDialog::isSelected(int row) const
+{
+    return m_selected.value(row, true);
+}
+
+int XlsImportDialog::selectedCount() const
+{
+    int count = 0;
+    for (int i = 0; i < m_statement.movements.size(); ++i)
+        count += isSelected(i) ? 1 : 0;
+    return count;
+}
+
+void XlsImportDialog::setAllSelected(bool selected)
+{
+    m_fillingPreview = true;
+    for (int row = 0; row < m_statement.movements.size(); ++row) {
+        m_selected[row] = selected;
+        m_table->item(row, ImportColumn)->setCheckState(selected ? Qt::Checked : Qt::Unchecked);
+        updateRowStyle(row);
+    }
+    m_fillingPreview = false;
+    updateTotals();
+    updateVerification();
+    updateInstallmentsHint();
+}
+
+void XlsImportDialog::autoSelect()
+{
+    const auto& mvs = m_statement.movements;
+    m_selected.fill(true, mvs.size());
+    int existing = 0;
+    int before = 0;
+    QDate previousDate;
+
+    const auto accountId = m_accountCombo->currentData().toString();
+    if (!accountId.isEmpty() && !mvs.isEmpty()) {
+        try {
+            const auto file = MyMoneyFile::instance();
+            const auto account = file->account(accountId);
+            previousDate = QDate::fromString(account.value(QStringLiteral("lastImportedTransactionDate")), Qt::ISODate);
+
+            // the bank ids of the transactions already in the account
+            QSet<QString> bankIds;
+            MyMoneyTransactionFilter filter(accountId);
+            QList<QPair<MyMoneyTransaction, MyMoneySplit>> list;
+            file->transactionList(list, filter);
+            for (const auto& entry : std::as_const(list)) {
+                if (entry.second.accountId() == accountId && !entry.second.bankID().isEmpty())
+                    bankIds.insert(entry.second.bankID());
+            }
+
+            for (int i = 0; i < mvs.size(); ++i) {
+                if (bankIds.contains(mvs.at(i).uniqueId)) {
+                    m_selected[i] = false;
+                    ++existing;
+                } else if (previousDate.isValid() && mvs.at(i).date < previousDate) {
+                    // older than the last import: most likely imported before
+                    // from a file with a different format (other description)
+                    m_selected[i] = false;
+                    ++before;
+                }
+            }
+        } catch (const MyMoneyException&) {
         }
     }
-    m_fillingPreview = wasFilling;
+
+    // the table may still show another statement while a preset is loaded
+    if (m_table->rowCount() == mvs.size()) {
+        m_fillingPreview = true;
+        for (int row = 0; row < mvs.size(); ++row) {
+            if (auto item = m_table->item(row, ImportColumn)) {
+                item->setCheckState(m_selected.at(row) ? Qt::Checked : Qt::Unchecked);
+                updateRowStyle(row);
+            }
+        }
+        m_fillingPreview = false;
+    }
+
+    QStringList info;
+    if (existing > 0)
+        info << i18ncp("@info", "%1 movement is already in this account and was unchecked.", "%1 movements are already in this account and were unchecked.", existing);
+    if (before > 0)
+        info << i18ncp("@info",
+                       "%1 movement dated before the last import into this account (%2) was unchecked.",
+                       "%1 movements dated before the last import into this account (%2) were unchecked.",
+                       before,
+                       QLocale().toString(previousDate, QLocale::ShortFormat));
+    if (!info.isEmpty())
+        info << i18nc("@info", "Check them again if they must be imported.");
+    m_autoSelection->setText(info.join(QLatin1Char(' ')));
+    m_autoSelection->setVisible(!info.isEmpty());
+
+    updateTotals();
+    updateVerification();
+    updateInstallmentsHint();
 }
 
 void XlsImportDialog::onItemChanged(int row, int column)
 {
-    if (m_fillingPreview || column != 4 || row < 0 || row >= m_statement.movements.size())
+    if (m_fillingPreview || row < 0 || row >= m_statement.movements.size())
         return;
-    const bool credit = m_table->item(row, 4)->checkState() == Qt::Checked;
+    if (column == ImportColumn) {
+        m_selected[row] = m_table->item(row, ImportColumn)->checkState() == Qt::Checked;
+        updateRowStyle(row);
+        updateTotals();
+        updateVerification();
+        updateInstallmentsHint();
+        return;
+    }
+    if (column != CreditColumn)
+        return;
+    const bool credit = m_table->item(row, CreditColumn)->checkState() == Qt::Checked;
     const auto key = correctionKey(m_statement.movements.at(row).description);
 
     // remember the correction (or forget it when going back to what the parser detected)
@@ -537,7 +731,10 @@ void XlsImportDialog::updateInstallmentsHint()
 {
     QStringList purchases;
     if (m_statement.preset == StatementPreset::CreditCard && !m_installmentsCombo->currentData().toString().isEmpty()) {
-        for (const auto& mv : std::as_const(m_statement.movements)) {
+        for (int i = 0; i < m_statement.movements.size(); ++i) {
+            const auto& mv = m_statement.movements.at(i);
+            if (!isSelected(i))
+                continue;
             // the first installment of a purchase
             if (mv.installment.startsWith(QLatin1String("01/")) || mv.installment.startsWith(QLatin1String("1/"))) {
                 const auto total = mv.installment.section(QLatin1Char('/'), 1).toInt();
@@ -582,23 +779,23 @@ void XlsImportDialog::fillPreview()
     m_table->setRowCount(st.movements.size());
     for (int row = 0; row < st.movements.size(); ++row) {
         const auto& mv = st.movements.at(row);
-        m_table->setItem(row, 0, new QTableWidgetItem(locale.toString(mv.date, QLocale::ShortFormat)));
-        m_table->setItem(row, 1, new QTableWidgetItem(mv.description));
-        m_table->setItem(row, 2, new QTableWidgetItem(movementDetails(mv)));
+        auto import = new QTableWidgetItem;
+        import->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
+        import->setCheckState(isSelected(row) ? Qt::Checked : Qt::Unchecked);
+        m_table->setItem(row, ImportColumn, import);
+        m_table->setItem(row, DateColumn, new QTableWidgetItem(locale.toString(mv.date, QLocale::ShortFormat)));
+        m_table->setItem(row, DescriptionColumn, new QTableWidgetItem(mv.description));
+        m_table->setItem(row, DetailsColumn, new QTableWidgetItem(movementDetails(mv)));
         auto amount = new QTableWidgetItem(formatAmount(mv.amount, st.currency));
         amount->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        if (mv.amount < 0)
-            amount->setForeground(Qt::red);
-        m_table->setItem(row, 3, amount);
+        m_table->setItem(row, AmountColumn, amount);
         auto credit = new QTableWidgetItem;
         credit->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
         credit->setCheckState(mv.amount > 0 ? Qt::Checked : Qt::Unchecked);
-        m_table->setItem(row, 4, credit);
+        m_table->setItem(row, CreditColumn, credit);
     }
-    m_table->resizeColumnToContents(0);
-    m_table->resizeColumnToContents(2);
-    m_table->resizeColumnToContents(3);
-    m_table->resizeColumnToContents(4);
+    for (const auto col : {ImportColumn, DateColumn, DetailsColumn, AmountColumn, CreditColumn})
+        m_table->resizeColumnToContents(col);
     for (int row = 0; row < st.movements.size(); ++row)
         setMovementCredit(row, st.movements.at(row).amount > 0); // marks remembered corrections
     m_fillingPreview = false;
@@ -619,7 +816,23 @@ XlsImportOptions XlsImportDialog::options() const
     return o;
 }
 
-const BankStatementData& XlsImportDialog::statement() const
+BankStatementData XlsImportDialog::statement() const
 {
-    return m_statement;
+    // only the movements selected by the user; the closing balance and
+    // the period stay those of the statement
+    auto result = m_statement;
+    result.movements.clear();
+    result.totalDebits = 0;
+    result.totalCredits = 0;
+    for (int i = 0; i < m_statement.movements.size(); ++i) {
+        if (!isSelected(i))
+            continue;
+        const auto& mv = m_statement.movements.at(i);
+        result.movements.append(mv);
+        if (mv.amount < 0)
+            result.totalDebits += -mv.amount;
+        else
+            result.totalCredits += mv.amount;
+    }
+    return result;
 }

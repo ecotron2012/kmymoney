@@ -63,8 +63,9 @@ public:
                     QWidget* parent = nullptr);
 
     XlsImportOptions options() const;
-    /// The statement parsed with the selected preset
-    const BankStatementData& statement() const;
+    /// The statement parsed with the selected preset, containing only
+    /// the movements selected for import
+    BankStatementData statement() const;
 
 private:
     void loadPreset(StatementPreset preset);
@@ -78,6 +79,14 @@ private:
     void onAccept();
     /// changes the type of the movement in @a row without triggering onItemChanged()
     void setMovementCredit(int row, bool credit);
+    /// font, color and tooltip of a row (corrected type, not imported)
+    void updateRowStyle(int row);
+    bool isSelected(int row) const;
+    int selectedCount() const;
+    void setAllSelected(bool selected);
+    /// unchecks the movements already in the selected account and those
+    /// dated before its last import
+    void autoSelect();
     /// loads the corrections remembered for the current preset and applies them
     void applyRememberedCorrections();
     void saveCorrections() const;
@@ -105,8 +114,10 @@ private:
     QLabel* m_warnings;
     QLabel* m_movementsLabel;
     QLabel* m_verification;
+    QLabel* m_autoSelection;
     bool m_verificationFailed;
     bool m_fillingPreview;
+    QVector<bool> m_selected; ///< movements to import
     QVector<bool> m_parsedCredit; ///< type of each movement as detected by the parser
     QHash<QString, bool> m_corrections; ///< normalized description -> credit (deposit / payment to the card)
     QTableWidget* m_table;
